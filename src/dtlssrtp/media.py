@@ -36,7 +36,11 @@ def _fail(reason):
 
 
 def parse_record_header(data):
-    """Read one DTLS record header and prove the body is fully present."""
+    """Read one DTLS record header and prove the body is fully present.
+
+    The declared length must match the bytes that follow the header exactly:
+    a single missing byte is truncation, a single extra byte is malformed.
+    """
     if not isinstance(data, (bytes, bytearray)):
         raise ValueError("record must be bytes")
     if len(data) < HEADER_LEN:
@@ -47,10 +51,10 @@ def parse_record_header(data):
     version = bytes(data[1:3])
     if version != DTLS_VERSION:
         raise ValueError("unsupported record version")
-    epoch = int.from_bytes(data[3:5], "little")
+    epoch = int.from_bytes(data[3:5], "big")
     sequence = int.from_bytes(data[5:11], "big")
     length = int.from_bytes(data[11:13], "big")
-    if length > len(data):
+    if length != len(data) - HEADER_LEN:
         raise ValueError("record body is truncated")
     return {
         "content_type": content_type,
@@ -62,17 +66,27 @@ def parse_record_header(data):
 
 
 def parse_records(data):
-    """Walk every record in one datagram; trailing bytes are an error."""
+    """Walk every record in one datagram; records must be back to back.
+
+    Trailing bytes that cannot form another header, and a final record whose
+    declared body runs past the datagram, are both rejected.
+    """
     if not isinstance(data, (bytes, bytearray)):
         raise ValueError("datagram must be bytes")
     records = []
     offset = 0
-    while offset + HEADER_LEN < len(data):
-        header = parse_record_header(bytes(data[offset:]))
-        start = offset + HEADER_LEN
-        end = start + header["length"]
-        records.append((header, bytes(data[start:end])))
-        offset = end
+    total = len(data)
+    while offset < total:
+        remaining = total - offset
+        if remaining < HEADER_LEN:
+            raise ValueError("trailing bytes shorter than a record header")
+        length = int.from_bytes(data[offset + 11 : offset + 13], "big")
+        if remaining < HEADER_LEN + length:
+            raise ValueError("record body is truncated")
+        chunk = bytes(data[offset : offset + HEADER_LEN + length])
+        header = parse_record_header(chunk)
+        records.append((header, chunk[HEADER_LEN:]))
+        offset += HEADER_LEN + length
     return records
 
 
@@ -92,8 +106,10 @@ def handshake_transcript(payloads):
             raise ValueError("handshake msg_type must be a single byte")
         if not isinstance(body, (bytes, bytearray)):
             raise ValueError("handshake body must be bytes")
+        if len(body) > 0xFFFFFF:
+            raise ValueError("handshake body is too long for its length prefix")
         out.append(msg_type)
-        out.extend(len(body).to_bytes(2, "big"))
+        out.extend(len(body).to_bytes(3, "big"))
         out.extend(body)
     return bytes(out)
 
@@ -103,7 +119,7 @@ def fingerprint_digest(der):
     if not isinstance(der, (bytes, bytearray)) or not der:
         raise ValueError("certificate must be non-empty DER bytes")
     digest = hashlib.sha256(bytes(der)).digest()
-    return ":".join(f"{byte:02x}" for byte in digest)
+    return ":".join(f"{byte:02X}" for byte in digest)
 
 
 def canonical_fingerprint(value):
@@ -111,6 +127,8 @@ def canonical_fingerprint(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("fingerprint must be a non-empty string")
     cleaned = "".join(value.split()).replace(":", "").upper()
+    if len(cleaned) != 64:
+        raise ValueError("fingerprint must cover exactly 32 octets")
     if any(char not in "0123456789ABCDEF" for char in cleaned):
         raise ValueError("fingerprint must be hexadecimal")
     return ":".join(cleaned[index : index + 2] for index in range(0, 64, 2))
@@ -118,7 +136,7 @@ def canonical_fingerprint(value):
 
 def _expand(secret, label, salt, length):
     out = b""
-    counter = 0
+    counter = 1
     while len(out) < length:
         material = label.encode("utf-8") + salt + bytes([counter])
         out += hmac.new(secret, material, hashlib.sha256).digest()
@@ -143,8 +161,8 @@ def derive_keying_material(master_secret, master_salt, policy):
     secret = bytes(master_secret)
     salt = bytes(master_salt)
     return {
-        "client_key": _expand(secret, "server key", salt, key_length),
-        "server_key": _expand(secret, "client key", salt, key_length),
+        "client_key": _expand(secret, "client key", salt, key_length),
+        "server_key": _expand(secret, "server key", salt, key_length),
         "client_salt": _expand(secret, "client salt", salt, salt_length),
         "server_salt": _expand(secret, "server salt", salt, salt_length),
     }
@@ -163,13 +181,13 @@ def _session_material(session):
 
 
 def srtp_tag(session, header, payload):
-    """Authentication tag over the packet header, the salt and the payload."""
+    """Authentication tag over the packet header, payload and salt."""
     key, salt = _session_material(session)
     for part in (header, payload):
         if not isinstance(part, (bytes, bytearray)):
             raise ValueError("header and payload must be bytes")
     mac = hmac.new(
-        key, salt + bytes(payload), hashlib.sha256
+        key, bytes(header) + bytes(payload) + salt, hashlib.sha256
     ).digest()
     return mac[:TAG_LEN]
 
@@ -197,43 +215,57 @@ def srtp_keystream(session, ssrc, index, length):
 
 
 def unprotect_rtp(packet, session, state):
-    """Validate and decrypt one SRTP packet against a sliding replay window."""
+    """Validate and decrypt one SRTP packet against a sliding replay window.
+
+    Stages run in a fixed order: length, version, authentication tag, replay
+    window, decrypt. The window only advances once every stage succeeds, so a
+    rejected packet never consumes window state.
+    """
     if not isinstance(packet, (bytes, bytearray)):
         raise ValueError("packet must be bytes")
     if not isinstance(state, dict):
         raise ValueError("state must be a mutable mapping")
+    # Stage 1: length.
     if len(packet) < RTP_HEADER_LEN + TAG_LEN:
         return _fail("packet")
     header = bytes(packet[:RTP_HEADER_LEN])
     body = bytes(packet[RTP_HEADER_LEN:-TAG_LEN])
     tag = bytes(packet[-TAG_LEN:])
+    # Stage 2: version.
     if header[0] >> 6 != 2:
         return _fail("version")
     sequence = int.from_bytes(header[2:4], "big")
     ssrc = int.from_bytes(header[8:12], "big")
+    # Stage 3: authentication tag (covers header, payload and salt).
     if not hmac.compare_digest(srtp_tag(session, header, body), tag):
         return _fail("tag")
 
+    # Stage 4: replay window. Compute the candidate window state without
+    # touching ``state`` so a later failure cannot consume window state.
     highest = state.get("highest", -1)
     bitmap = state.get("bitmap", 0)
     if sequence > highest:
         shift = sequence - highest
         if shift >= WINDOW:
-            bitmap = 0
+            candidate_bitmap = 0
         else:
-            bitmap = (bitmap << shift) & ((1 << WINDOW) - 1)
-        bitmap |= 1
-        highest = sequence
+            candidate_bitmap = (bitmap << shift) & ((1 << WINDOW) - 1)
+        candidate_bitmap |= 1
+        candidate_highest = sequence
     else:
         offset = highest - sequence
         if offset >= WINDOW:
             return _fail("replay")
-        bitmap |= 1 << offset
+        if bitmap & (1 << offset):
+            return _fail("replay")
+        candidate_bitmap = bitmap | (1 << offset)
+        candidate_highest = highest
 
+    # Stage 5: decrypt. Only now is the window allowed to advance.
     keystream = srtp_keystream(session, ssrc, sequence, len(body))
     payload = bytes(left ^ right for left, right in zip(body, keystream))
-    state["highest"] = highest
-    state["bitmap"] = bitmap
+    state["highest"] = candidate_highest
+    state["bitmap"] = candidate_bitmap
     return {
         "ok": True,
         "reason": None,
